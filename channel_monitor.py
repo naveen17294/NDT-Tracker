@@ -151,7 +151,22 @@ class ChannelMonitor:
         await self.refresh_channels()
 
         self._register_message_handler()
+        await self._warm_dialog_cache()
         logger.info(f"Monitoring {len(self._monitored_channel_ids)} channels")
+
+    async def _warm_dialog_cache(self):
+        """
+        Populate Telethon's entity and channel-pts cache after connecting.
+
+        StringSession holds no entities or channel pts states across restarts, so
+        UpdateChannelTooLong / pts gaps cannot fetch getChannelDifference until
+        get_dialogs() loads access_hashes and initial channel pts.
+        """
+        try:
+            dialogs = await self.client.get_dialogs(limit=None)
+            logger.info(f"Synced {len(dialogs)} Telethon dialogs into update cache")
+        except Exception as e:
+            logger.warning(f"Could not sync Telethon dialogs at startup: {e}")
 
     async def refresh_channels(self):
         """Reload active channels from database."""
@@ -684,6 +699,7 @@ class ChannelMonitor:
             self.auth_failed = False
             await self.refresh_channels()
             self._register_message_handler()
+            await self._warm_dialog_cache()
             logger.info("✅ Telethon client reconnected")
             return True
         except Exception as e:
