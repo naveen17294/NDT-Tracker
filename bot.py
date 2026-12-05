@@ -893,8 +893,8 @@ async def _apply_add_channel(update, context, text):
                 channel_info['channel_name'],
                 channel_info['channel_username']
             )
-            # Make it active by default when manually added
-            await db.toggle_channel(channel_info['channel_id'])
+            # Make it active by default when manually added (idempotent if already active)
+            await db.activate_channel(channel_info['channel_id'])
             await monitor.refresh_channels()
 
             await update.effective_message.reply_text(

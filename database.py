@@ -192,14 +192,22 @@ class Database:
         )
         return new_state
 
+    async def activate_channel(self, channel_id):
+        """Ensure a channel is marked active (idempotent; unlike toggle_channel)."""
+        affected = await self.backend.execute(
+            'UPDATE channels SET active = 1 WHERE channel_id = ?',
+            (channel_id,)
+        )
+        return affected > 0
+
     async def untrack_all_channels(self):
         """Set active = 0 for all channels."""
         return await self.backend.execute('UPDATE channels SET active = 0')
 
     async def untrack_specific_channel(self, identifier):
-        """Set active = 0 for a specific channel by username or name."""
+        """Set active = 0 for a specific channel by username or name (case-insensitive)."""
         affected = await self.backend.execute(
-            'UPDATE channels SET active = 0 WHERE channel_username LIKE ? OR channel_name LIKE ?',
+            'UPDATE channels SET active = 0 WHERE LOWER(channel_username) LIKE LOWER(?) OR LOWER(channel_name) LIKE LOWER(?)',
             (f"%{identifier}%", f"%{identifier}%")
         )
         return affected > 0

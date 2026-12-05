@@ -9,11 +9,11 @@ class PriceExtractor:
         self.price_patterns = [re.compile(p, re.IGNORECASE) for p in PRICE_PATTERNS]
         self.discount_pattern = re.compile(DISCOUNT_PATTERN, re.IGNORECASE)
         self.mrp_pattern = re.compile(
-            r'(?:MRP|M\.R\.P|original|actual|was)\s*[₹:.]?\s*([\d,]+(?:\.\d{1,2})?)',
+            r'(?:MRP|M\.R\.P|original|actual|was)\s*[₹:.]?\s*([\d,]+(?:\.\d{1,2})?)(?!\d|\s*%)',
             re.IGNORECASE
         )
         self.deal_price_pattern = re.compile(
-            r'(?:at|for|just|only|now|price|deal|offer)\s*[₹:.]?\s*([\d,]+(?:\.\d{1,2})?)',
+            r'(?:at|for|just|only|now|price|deal|offer)\s*[₹:.]?\s*([\d,]+(?:\.\d{1,2})?)(?!\d|\s*%|\s*(?:pc|pcs|left|hours?|hrs?|mins?|minutes?|pm|am|units?|pack)\b)',
             re.IGNORECASE
         )
 

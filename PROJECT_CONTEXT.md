@@ -8,7 +8,7 @@ by one Telethon connection:
 - **bot 2** — a feed. Mirrors everything the same channels post, *except* what you
   muted, with link previews on so products are visible without opening each link.
 
-**Stack:** Python 3.11, Telethon, python-telegram-bot 21, asyncpg / aiosqlite,
+**Stack:** Python 3.11, Telethon 1.44+, python-telegram-bot 21, asyncpg / aiosqlite,
 aiohttp, BeautifulSoup4.
 
 Why the code looks the way it does: `claude.md`. Deploying: `DEPLOYMENT.md`.

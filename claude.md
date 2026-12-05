@@ -322,7 +322,7 @@ Long-lived process on a small container — anything per-message compounds.
 - One shared `aiohttp.ClientSession` (was a new TLS context per URL), page reads
   capped via streaming, `soup.decompose()` to break BeautifulSoup's cycles.
 
-## 9. Startup
+## 9. Startup & Telethon reliability
 
 > ⚠️ **`main()`'s `asyncio.set_event_loop()` block looks like dead code and is not.**
 > python-telegram-bot 21.x calls `asyncio.get_event_loop()` inside `run_polling()`.
@@ -335,13 +335,32 @@ Long-lived process on a small container — anything per-message compounds.
 > scan and the service was reaped. Directory creation is likewise non-fatal — an
 > unguarded `os.makedirs` on a stale path crashed the app at import.
 
+> ⚠️ **Keep `telethon` current (`>=1.44.0`) and warm the dialog cache under `StringSession`.**
+> Pinning `telethon==1.36.0` broke on newer Telegram `Message` (`0x7600b9d3`) and
+> `MessageService` (`0x7a800e0a`) constructors, raising `TypeNotFoundError` inside
+> `getDifference` / `_recv_loop` and silently disconnecting the monitor. In addition,
+> `StringSession` starts with zero cached channel `access_hash`es and `pts` states, so
+> `_warm_dialog_cache()` calls `get_dialogs(limit=None)` after connecting. And
+> `ChannelMonitor.start()` checks `is_user_authorized()` before `client.start()` —
+> otherwise an expired `SESSION_STRING` tries to `input()` a phone number, fails with
+> `EOFError` while the socket stays open, and `/health` + `/stats` falsely report
+> `telethon_connected: true`. Pinned by `test_unauthorized_headless_session_fails_loudly`.
+
+`bot.py` builds both bots via `_build_application()` with cloud-friendly HTTPX
+timeouts (`connect=10s`, `read=20s`, `write=20s`, `pool=5s`), registers
+`_telegram_error_handler` / `_polling_error_callback` so transient `httpx.ReadError`
+polling blips log concisely without flooding logs, and guards `set_my_commands()`.
+`Notifier.send_deal_alert()` and `Mirror._throttled_send()` retry once on transient
+`NetworkError`/`TimedOut`.
+
 ## Tests
 
-`python test_pipeline.py` — offline, no credentials or network. 319 assertions
+`python test_pipeline.py` — offline, no credentials or network. 371 assertions
 covering the `WebPagePending` retry, both preview API shapes, the lookalike-word
 false positives, category leakage, negative-keyword vetoes, channel counters
-surviving a deal prune, cache bounds, Postgres retry/translation, and the
-event-loop shim.
+surviving a deal prune, cache bounds, Postgres retry/translation, event-loop shim,
+network error retries, expired-session detection, idempotent channel activation,
+percent-in-price traps, and owner-only guards.
 
 For the two bots specifically: affiliate-link collapsing and the ten-character ASIN
 boundary, the same deal from two channels alerting once, mute/dedup/prune

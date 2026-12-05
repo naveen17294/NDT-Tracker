@@ -181,9 +181,9 @@ class Notifier:
 
         # Links
         if deal_url:
-            lines.append(f'🔗 <a href="{deal_url}">Access Payload</a>')
+            lines.append(f'🔗 <a href="{html.escape(deal_url, quote=True)}">Access Payload</a>')
         if message_link:
-            lines.append(f'💬 <a href="{message_link}">View Source</a>')
+            lines.append(f'💬 <a href="{html.escape(message_link, quote=True)}">View Source</a>')
 
         # Time
         elapsed = time.time() - timestamp

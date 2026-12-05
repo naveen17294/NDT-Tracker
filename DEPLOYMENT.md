@@ -66,7 +66,9 @@ everything else keeps working.
 | `RuntimeError: There is no current event loop` | Running on Python 3.14. Pin via `.python-version` / `PYTHON_VERSION` |
 | `Port scan timeout reached` | Something slow ran before the web server bound. It must bind first |
 | Watchlist empty after a restart | On SQLite, not Postgres. Check for `backend=postgres` in the logs |
-| Bot answers but never alerts | `telethon_connected: false`, or no channels selected — run `/channels` |
+| Bot answers but never alerts | `telethon_connected: false`, `telethon_authorized: false` in `/health` (regenerate `SESSION_STRING` with `python generate_session.py`), or no channels selected — run `/channels` |
+| `TypeNotFoundError: Could not find a matching Constructor ID` | Pinned `telethon` version is older than Telegram's current TL layer (`0x7600b9d3` / `0x7a800e0a`). Upgrade `telethon` in `requirements.txt` (`1.44.0+`) |
+| `telegram.error.NetworkError: httpx.ReadError` in logs | Transient long-polling socket drop on Render. PTB's updater retries automatically; handled as a concise warning when `_telegram_error_handler` is active |
 | A channel you joined is missing from `/channels` | Its name has no `deal`/`sale` in it. Find it with `/searchchannel <text>`, or widen `CHANNEL_NAME_FILTERS` |
 | A keyword stopped alerting | Check `/watchlist` for a 🚫 line, then `/testmatch <message>` — it prints `BLOCKED keyword:` when a negative keyword vetoed the match |
 | A command replies "❌ specify a…" | Fixed in v1.5.0 — bare commands ask instead. If you still see it, the deploy is on an older branch |

@@ -2,6 +2,17 @@
 
 Why each change exists is in `claude.md`; how to deploy is in `DEPLOYMENT.md`.
 
+## v1.6.1
+
+**Upgraded Telethon to `1.44.0` and warmed `StringSession` dialog cache.** Older `telethon==1.36.0` threw `TypeNotFoundError` on Telegram's newer `Message` (`0x7600b9d3`) and `MessageService` (`0x7a800e0a`) constructors in `getDifference` / `_recv_loop`, disconnecting the monitor on Render. `ChannelMonitor` now also syncs dialogs into Telethon's entity/`pts` cache right after connecting under `StringSession`.
+
+**Surfaced expired `SESSION_STRING` clearly in `/health` and `/stats`.** An unauthorized `StringSession` previously crashed on `input('Enter phone number: ')` with `EOFError` while leaving the socket connected, so `/health` and `/stats` falsely reported `Connected`. `ChannelMonitor` now checks `is_user_authorized()` first, disconnects cleanly, exposes `telethon_authorized: false`, and logs instructions to re-run `generate_session.py`.
+
+**Hardened Telegram API networking & edge-case bugs.**
+- Configured extended `HTTPXRequest` timeouts (`connect=10s`, `read=20s`, `write=20s`, `pool=5s`) and concise `NetworkError`/`TimedOut` error handlers for both bots, plus guarded `set_my_commands()` at startup.
+- Added a one-shot retry on transient `NetworkError`/`TimedOut` in `Notifier.send_deal_alert` and `Mirror._throttled_send`.
+- Fixed `/addchannel` toggling an already-active channel inactive (added idempotent `db.activate_channel()`), made `untrack_specific_channel()` case-insensitive across SQLite and Postgres, HTML-escaped alert `href` URLs, and fixed `"at 50% off"` being misparsed as a ₹50 deal price.
+
 ## v1.6.0
 
 **Added a second bot — the channel mirror.** Set `BOT2_TOKEN` and everything the

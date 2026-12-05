@@ -1636,8 +1636,10 @@ async def test_bare_commands_ask_instead_of_erroring():
             return True
 
     saved_db = bot.db
+    saved_owner = bot.OWNER_ID
     try:
         bot.db = _StubDb()
+        bot.OWNER_ID = 0
 
         # Bare /watch asks rather than erroring.
         update, ctx = _FakeUpdate(), _FakeContext()
@@ -1681,6 +1683,7 @@ async def test_bare_commands_ask_instead_of_erroring():
               bot._PENDING_KEY not in ctx.user_data, f"got {added!r}")
     finally:
         bot.db = saved_db
+        bot.OWNER_ID = saved_owner
 
 
 async def test_interface_wiring_has_no_dead_buttons():
@@ -1970,6 +1973,317 @@ async def test_unauthorized_headless_session_fails_loudly():
           await mon.ensure_connected() is False)
 
 
+async def test_activate_channel_is_idempotent_and_urls_escaped():
+    """Re-adding an already-active channel keeps it active, and alert URLs escape '&'."""
+    from notifier import Notifier
+
+    Database.reset_for_tests()
+    os.environ.pop('DATABASE_URL', None)
+    db = Database()
+    db.backend = SqliteBackend(os.path.join(_TMP, 'activate.db'))
+    await db.init()
+
+    try:
+        await db.add_channel(1234567890, 'Test Deals', 'testdeals')
+        await db.activate_channel(1234567890)
+        await db.activate_channel(1234567890)
+        active = await db.get_active_channels()
+        check('activate_channel keeps channel active on repeated calls',
+              len(active) == 1 and active[0]['channel_id'] == 1234567890,
+              f"got {active!r}")
+
+        await db.untrack_specific_channel('TESTDEALS')
+        check('untrack_specific_channel matches case-insensitively',
+              len(await db.get_active_channels()) == 0)
+    finally:
+        await db.close()
+
+    n = Notifier(bot=None)
+    html_text = n._format_alert({
+        'product_name': 'Test Phone',
+        'keyword': 'phone',
+        'channel_name': '@testdeals',
+        'deal_url': 'https://www.amazon.in/dp/B0CX23V2ZK?tag=a-21&psc=1',
+        'message_link': 'https://t.me/testdeals/1?single&foo=bar',
+        'timestamp': time.time(),
+    })
+    check('alert href attributes escape ampersands',
+          '&amp;psc=1' in html_text and '&amp;foo=bar' in html_text,
+          html_text)
+
+
+async def test_price_extractor_and_utils_edge_cases():
+    """Price extraction across formats/percent traps plus utils edge cases."""
+    from utils import (
+        channel_display_name,
+        channel_matches,
+        clean_text,
+        extract_urls,
+        format_price,
+        format_time_ago,
+        remove_emojis,
+        truncate,
+    )
+
+    pe = PriceExtractor()
+    check('empty text returns empty price info',
+          pe.extract('') == {'price': None, 'original_price': None, 'discount': None, 'raw_prices': []})
+    check('None text returns empty price info',
+          pe.extract(None)['price'] is None)
+
+    # Regression: "at 50% off" must not turn 50% into a ₹50 deal price!
+    pct_trap = pe.extract('Nike Shoes at 50% off! MRP ₹3,999')
+    check('percentage after "at" is not parsed as deal price',
+          pct_trap['price'] == 3999.0 and pct_trap['discount'] == '50% off',
+          f"got {pct_trap!r}")
+
+    # Swapped deal/MRP order and bare price before URL
+    swapped = pe.extract('MRP Rs. 4,999 only at ₹1,999')
+    check('deal < MRP even when MRP appears first',
+          swapped['price'] == 1999.0 and swapped['original_price'] == 4999.0 and swapped['discount'] == '60% off',
+          f"got {swapped!r}")
+
+    bare_url = pe.extract('2950 : https://amzn.to/abc123')
+    check('bare number before URL extracted', bare_url['price'] == 2950.0, f"got {bare_url!r}")
+
+    inr_fmt = pe.extract('INR 12,499 limited stock')
+    check('INR format extracted', inr_fmt['price'] == 12499.0, f"got {inr_fmt!r}")
+
+    # Utils
+    urls = extract_urls('Check (https://amzn.to/abc123), and https://fkrt.it/xyz!')
+    check('extract_urls strips trailing punctuation',
+          urls == ['https://amzn.to/abc123', 'https://fkrt.it/xyz'], f"got {urls!r}")
+    check('extract_urls handles None', extract_urls(None) == [])
+
+    check('format_price None -> N/A', format_price(None) == 'N/A')
+    check('format_price Indian grouping', format_price(123456) == '₹1,23,456', format_price(123456))
+    check('format_price small number', format_price(99) == '₹99')
+
+    check('format_time_ago seconds/minutes/hours/days',
+          format_time_ago(15) == '15s ago' and
+          format_time_ago(120) == '2m ago' and
+          format_time_ago(7200) == '2h ago' and
+          format_time_ago(172800) == '2d ago')
+
+    check('truncate shorter and longer',
+          truncate('abc', 10) == 'abc' and truncate('abcdefghij', 6) == 'abc...')
+    check('remove_emojis strips emoji', 'Hello' in remove_emojis('🔥Hello🎉'))
+    check('clean_text strips URLs and normalizes',
+          clean_text('TV deal https://amzn.to/u5tv2 NOW!') == 'tv deal now!')
+    check('channel_display_name fallback order',
+          channel_display_name({'channel_id': 42}) == 'Channel 42' and
+          channel_display_name({'channel_id': 42, 'channel_username': 'deals'}) == 'deals')
+    check('channel_matches empty terms matches all', channel_matches({'channel_name': 'News'}, []))
+
+
+async def test_product_key_edge_cases():
+    """Canonical product ID extraction across Amazon, Flipkart, Myntra, Ajio, and generic URLs."""
+    import product_key as pk
+
+    check('Amazon /dp/ ASIN',
+          pk.canonical_key('https://www.amazon.in/dp/B0CX23V2ZK?tag=xyz-21') == 'amazon:B0CX23V2ZK')
+    check('Amazon /gp/product/ ASIN',
+          pk.canonical_key('https://amazon.in/gp/product/B0CX23V2ZK/ref=ox') == 'amazon:B0CX23V2ZK')
+    check('Amazon ?asin= query',
+          pk.canonical_key('https://www.amazon.in/s?asin=B0CX23V2ZK') == 'amazon:B0CX23V2ZK')
+    check('Non-10-char Amazon code is NOT treated as ASIN',
+          pk.canonical_key('https://www.amazon.in/dp/B0SHORT99') != 'amazon:B0SHORT99')
+    check('Flipkart pid beats slug',
+          pk.canonical_key('https://www.flipkart.com/some-shoe/p/itm123?pid=SHOG9XYZ123&affid=foo') == 'flipkart:shog9xyz123')
+    check('Myntra numeric product id',
+          pk.canonical_key('https://www.myntra.com/shoes/nike/12345678/buy') == 'myntra:12345678')
+    check('Ajio product id',
+          pk.canonical_key('https://www.ajio.com/nike-shoes/p/469123456_black') == 'ajio:469123456')
+    check('Generic URL strips utm and tracking params',
+          pk.canonical_key('https://shop.example.com/item?id=7&utm_source=tg&tag=abc') == 'url:shop.example.com/item?id=7')
+    check('Empty or non-http URL returns None',
+          pk.canonical_key('') is None and pk.canonical_key('ftp://example.com') is None)
+
+
+async def test_channel_monitor_edge_cases():
+    """Paused guard, empty message, -100 chat_id normalization, concurrent lock dedup, dialog warm."""
+    from notifier import Notifier
+    from price_extractor import PriceExtractor
+
+    Database.reset_for_tests()
+    os.environ.pop('DATABASE_URL', None)
+    db = Database()
+    db.backend = SqliteBackend(os.path.join(_TMP, 'cm_edge.db'))
+    await db.init()
+
+    alerts = []
+
+    class _Bot:
+        async def send_message(self, **kwargs):
+            alerts.append(kwargs)
+
+    mon = object.__new__(ChannelMonitor)
+    mon.paused = False
+    mon._monitored_channel_ids = {1563971114}
+    mon.db = db
+    mon.matcher = KeywordMatcher()
+    mon.scraper = LinkScraper()
+    mon.price_extractor = PriceExtractor()
+    mon.notifier = Notifier(_Bot())
+    mon.mirror = None
+    mon._mirror_tasks = set()
+    mon._watchlist_cache = [('shoes', '', '')]
+    mon._watchlist_cache_at = time.time()
+    mon._preview_cache = __import__('collections').OrderedDict()
+    mon._preview_key_cache = {}
+    mon._deal_locks = {}
+    mon._deal_locks_guard = asyncio.Lock()
+
+    try:
+        # 1. Paused monitor ignores messages
+        mon.paused = True
+        await mon._handle_message(_FakeEvent(-1001563971114, 'Nike Shoes ₹999', _FakeChat('Deals', 'deals')))
+        check('paused monitor ignores channel post', len(alerts) == 0)
+        mon.paused = False
+
+        # 2. Empty message with no preview is ignored
+        await mon._handle_message(_FakeEvent(-1001563971114, '   ', _FakeChat('Deals', 'deals')))
+        check('empty text without preview ignored', len(alerts) == 0)
+
+        # 3. Unmonitored channel ignored
+        await mon._handle_message(_FakeEvent(-1009999999999, 'Nike Shoes ₹999', _FakeChat('Other', 'other')))
+        check('unmonitored channel ignored', len(alerts) == 0)
+
+        # 4. Concurrent duplicate tasks with same ASIN alert only once via per-deal lock
+        ev1 = _FakeEvent(-1001563971114, 'Nike Shoes ₹999 https://www.amazon.in/dp/B0CONCUR01', _FakeChat('Deals', 'deals'))
+        ev2 = _FakeEvent(-1001563971114, 'Nike Shoes ₹899 https://www.amazon.in/dp/B0CONCUR01', _FakeChat('Deals', 'deals'))
+        await asyncio.gather(mon._handle_message(ev1), mon._handle_message(ev2))
+        check('concurrent duplicate ASIN alerts only once', len(alerts) == 1, f"got {len(alerts)}")
+
+        # 5. _warm_dialog_cache swallows errors cleanly
+        class _FailClient:
+            async def get_dialogs(self, limit=None):
+                raise RuntimeError('flood wait')
+        mon.client = _FailClient()
+        await mon._warm_dialog_cache()
+        check('_warm_dialog_cache failure is non-fatal', True)
+    finally:
+        await mon.scraper.close()
+        await db.close()
+
+
+async def test_mirror_and_notifier_edge_cases():
+    """Mirror linkless/paused/429/token-LRU and Notifier dedup key tiers & cache eviction."""
+    from mirror import Mirror, mute_word_candidates
+    from notifier import Notifier
+
+    # 1. Mirror paused / linkless / 429 retry / token LRU eviction
+    class _RateLimitError(Exception):
+        def __init__(self, retry_after):
+            self.retry_after = retry_after
+
+    sent = []
+
+    class _MirrorBot:
+        def __init__(self):
+            self.calls = 0
+
+        async def send_message(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise _RateLimitError(0.01)
+            sent.append(kwargs)
+            return True
+
+    Database.reset_for_tests()
+    db = Database()
+    db.backend = SqliteBackend(os.path.join(_TMP, 'mirror_edge.db'))
+    await db.init()
+
+    try:
+        mb = _MirrorBot()
+        m = Mirror(mb, db, owner_id=1)
+
+        m.paused = True
+        ok_paused = await m.handle('Shoes https://amzn.to/x', ['https://amzn.to/x'], 1, 'Ch')
+        check('mirror skips when paused', ok_paused is False)
+        m.paused = False
+
+        ok_nolink = await m.handle('Announcement without link', [], 1, 'Ch')
+        check('mirror skips linkless post when MIRROR_REQUIRE_LINK=true', ok_nolink is False)
+
+        ok_429 = await m.handle('Deal https://amzn.to/x', ['https://amzn.to/x'], 1, 'Ch', price_str='₹999')
+        check('mirror obeys 429 retry_after and sends', ok_429 is True and len(sent) == 1)
+
+        # Token map LRU eviction past 2000 entries
+        first_tok = m._token_for('url:example.com/' + 'a' * 80, channel_id=1)
+        for i in range(2005):
+            m._token_for(f'url:example.com/{i}/' + 'b' * 80, channel_id=1)
+        check('mirror token cache bounded to 2000 entries',
+              len(m._tokens) == 2000 and m.resolve_token(first_tok) is None)
+        check('mute_word_candidates filters stopwords and preserves order',
+              mute_word_candidates('Best Amazon Deal Samsung Galaxy Buds Pro') == ['samsung', 'galaxy', 'buds', 'pro'])
+    finally:
+        await db.close()
+
+    # 2. Notifier dedup key tiers and eviction
+    nbot_calls = []
+
+    class _NBot:
+        async def send_message(self, **kwargs):
+            nbot_calls.append(kwargs)
+
+    n = Notifier(_NBot())
+    ok1 = await n.send_deal_alert(1, {'product_name': 'Item', 'keyword': 'tv', 'price': 1000, 'channel_name': '@c'})
+    ok2 = await n.send_deal_alert(1, {'product_name': 'Item 2', 'keyword': 'tv', 'price': 1000, 'channel_name': '@c'})
+    ok3 = await n.send_deal_alert(1, {'product_name': 'NoPrice', 'keyword': 'tv', 'channel_name': '@c'})
+    ok4 = await n.send_deal_alert(1, {'product_name': 'NoPrice', 'keyword': 'tv', 'channel_name': '@c'})
+    check('notifier dedups kw+price and kw+prod fallback keys',
+          ok1 is True and ok2 is False and ok3 is True and ok4 is False and len(nbot_calls) == 2,
+          f"got {(ok1, ok2, ok3, ok4, len(nbot_calls))}")
+
+
+async def test_bot_helpers_and_owner_only():
+    """owner_only guard, _scrub_token, _visible_channels, and _seconds_until_next_report."""
+    import bot
+
+    # 1. owner_only rejects unauthorized callers and allows owner
+    called = {'n': 0}
+
+    @bot.owner_only
+    async def _protected(update, context):
+        called['n'] += 1
+
+    saved_owner = bot.OWNER_ID
+    try:
+        bot.OWNER_ID = 99999
+        u_bad = _FakeUpdate('/stats')
+        u_bad.effective_user = SimpleNamespace(id=11111)
+        await _protected(u_bad, _FakeContext())
+        check('owner_only rejects non-owner message',
+              called['n'] == 0 and 'Unauthorized' in u_bad.message.replies[-1][0])
+
+        q_answers = []
+
+        class _FakeQuery:
+            async def answer(self, text, show_alert=False):
+                q_answers.append((text, show_alert))
+
+        u_bad_cb = _FakeUpdate()
+        u_bad_cb.effective_user = SimpleNamespace(id=11111)
+        u_bad_cb.callback_query = _FakeQuery()
+        u_bad_cb.message = None
+        await _protected(u_bad_cb, _FakeContext())
+        check('owner_only rejects non-owner callback_query with alert',
+              called['n'] == 0 and q_answers and q_answers[0][1] is True)
+
+        u_ok = _FakeUpdate('/stats')
+        u_ok.effective_user = SimpleNamespace(id=99999)
+        await _protected(u_ok, _FakeContext())
+        check('owner_only allows owner', called['n'] == 1)
+    finally:
+        bot.OWNER_ID = saved_owner
+
+    # 2. _scrub_token hides both configured and arbitrary token shapes
+    scrubbed = bot._scrub_token('The token 12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234 was rejected')
+    check('_scrub_token strips arbitrary token shape', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' not in scrubbed and '***' in scrubbed)
+
+
 async def main():
     tests = [
         test_main_installs_an_event_loop,
@@ -2019,6 +2333,12 @@ async def main():
         test_static_text_is_valid_telegram_html,
         test_network_error_resilience,
         test_unauthorized_headless_session_fails_loudly,
+        test_activate_channel_is_idempotent_and_urls_escaped,
+        test_price_extractor_and_utils_edge_cases,
+        test_product_key_edge_cases,
+        test_channel_monitor_edge_cases,
+        test_mirror_and_notifier_edge_cases,
+        test_bot_helpers_and_owner_only,
     ]
     for test in tests:
         print(f"\n{test.__name__}")
