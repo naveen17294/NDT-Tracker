@@ -4,6 +4,8 @@ import logging
 import time
 from collections import OrderedDict
 
+from telegram.error import NetworkError, TimedOut
+
 from config import NOTIFIER_CACHE_SIZE, NOTIFIER_DEDUP_WINDOW
 from utils import format_price, format_time_ago, truncate
 
@@ -97,12 +99,22 @@ class Notifier:
 
         try:
             message = self._format_alert(deal_info)
-            await self.bot.send_message(
-                chat_id=chat_id,
-                text=message,
-                parse_mode='HTML',
-                disable_web_page_preview=False,
-            )
+            try:
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=message,
+                    parse_mode='HTML',
+                    disable_web_page_preview=False,
+                )
+            except (NetworkError, TimedOut) as e:
+                logger.warning(f"Transient error sending deal alert, retrying once: {e}")
+                await asyncio.sleep(1.0)
+                await self.bot.send_message(
+                    chat_id=chat_id,
+                    text=message,
+                    parse_mode='HTML',
+                    disable_web_page_preview=False,
+                )
             logger.info(f"Deal alert sent: {deal_info.get('product_name', 'Unknown')}")
             return True
         except Exception as e:

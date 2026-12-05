@@ -15,6 +15,7 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
+from telegram.error import NetworkError, TimedOut
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -1024,7 +1025,13 @@ async def _render_stats():
     is_paused = monitor.paused if monitor else True
 
     status_str = "⏸️ Paused" if is_paused else "🟢 Active & Monitoring"
-    link_str = "🟢 Connected" if (monitor and monitor.is_connected()) else "🔴 Disconnected"
+    connected = bool(monitor and monitor.is_connected())
+    if connected:
+        link_str = "🟢 Connected"
+    elif monitor and getattr(monitor, 'auth_failed', False):
+        link_str = "🔴 Session expired (update SESSION_STRING)"
+    else:
+        link_str = "🔴 Disconnected"
     uptime = format_time_ago(time.time() - _started_at)
 
     if mirror is None:
@@ -1573,7 +1580,8 @@ async def _start_web_server():
         return web.json_response({
             'status': 'ok',
             'telethon_connected': connected,
-            'monitoring': bool(monitor and not monitor.paused),
+            'telethon_authorized': not bool(monitor and getattr(monitor, 'auth_failed', False)),
+            'monitoring': bool(monitor and connected and not monitor.paused),
             'channels': len(monitor._monitored_channel_ids) if monitor else 0,
             'uptime_seconds': int(time.time() - _started_at),
         })
@@ -1844,6 +1852,47 @@ def _scrub_token(value):
     return re.sub(r'\b\d{6,12}:[A-Za-z0-9_-]{20,}\b', '***', text)
 
 
+async def _telegram_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    """Log transient Telegram network glitches concisely instead of dumping tracebacks."""
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning(f"Transient Telegram network error: {_scrub_token(err)}")
+        return
+    logger.error(f"Unhandled Telegram error: {_scrub_token(err)}", exc_info=err)
+
+
+def _polling_error_callback(label):
+    """Sync error_callback for manually driven Updater.start_polling()."""
+    def _callback(exc):
+        if isinstance(exc, (NetworkError, TimedOut)):
+            logger.warning(f"{label} polling network error (retrying): {_scrub_token(exc)}")
+        else:
+            logger.error(f"{label} polling error: {_scrub_token(exc)}")
+    return _callback
+
+
+def _build_application(token, *, post_init_cb=None, post_shutdown_cb=None):
+    """Build a PTB Application with cloud-friendly timeouts and error handling."""
+    builder = (
+        ApplicationBuilder()
+        .token(token)
+        .connect_timeout(10.0)
+        .read_timeout(20.0)
+        .write_timeout(20.0)
+        .pool_timeout(5.0)
+        .get_updates_connect_timeout(10.0)
+        .get_updates_read_timeout(20.0)
+        .get_updates_pool_timeout(5.0)
+    )
+    if post_init_cb is not None:
+        builder = builder.post_init(post_init_cb)
+    if post_shutdown_cb is not None:
+        builder = builder.post_shutdown(post_shutdown_cb)
+    app = builder.build()
+    app.add_error_handler(_telegram_error_handler)
+    return app
+
+
 def _mirror_off_reason():
     """Why the mirror is not running, or None when it should be."""
     if not BOT2_TOKEN:
@@ -1868,17 +1917,23 @@ async def _start_mirror():
         return
 
     try:
-        _mirror_app = ApplicationBuilder().token(BOT2_TOKEN).build()
+        _mirror_app = _build_application(BOT2_TOKEN)
         _mirror_app.add_handler(CommandHandler('start', mirror_start_command))
         _mirror_app.add_handler(CallbackQueryHandler(mirror_button))
 
         await _mirror_app.initialize()
         await _mirror_app.start()
-        await _mirror_app.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+        await _mirror_app.updater.start_polling(
+            allowed_updates=Update.ALL_TYPES,
+            error_callback=_polling_error_callback("Mirror"),
+        )
 
-        await _mirror_app.bot.set_my_commands([
-            BotCommand('start', '🪞 What this bot does'),
-        ])
+        try:
+            await _mirror_app.bot.set_my_commands([
+                BotCommand('start', '🪞 What this bot does'),
+            ])
+        except Exception as e:
+            logger.warning(f"Could not set mirror bot commands: {_scrub_token(e)}")
 
         mirror = Mirror(
             _mirror_app.bot, db, OWNER_ID,
@@ -1930,29 +1985,32 @@ async def post_init(application):
     # Menu order = how often you'd reach for it. Descriptions say what happens when
     # the command is tapped bare, because that is how the menu sends it — every one
     # of these either acts immediately or asks for what it needs.
-    await application.bot.set_my_commands([
-        BotCommand("menu", "☰ Everything, as buttons"),
-        BotCommand("watchlist", "📋 Your keywords — edit or delete"),
-        BotCommand("watch", "➕ Add a keyword (I'll ask)"),
-        BotCommand("channels", "📢 Pick channels to monitor"),
-        BotCommand("deals", "🔥 Deals matched in the last 24h"),
-        BotCommand("channelreport", "📊 Which channels are worth keeping"),
-        BotCommand("muted", "🔇 What the mirror is hiding"),
-        BotCommand("testmatch", "🧪 Would this message alert? (I'll ask)"),
-        BotCommand("exclude", "🚫 Block terms for a keyword"),
-        BotCommand("synonyms", "💡 What a keyword actually matches"),
-        BotCommand("updatesynonyms", "✏️ Change a keyword's synonyms"),
-        BotCommand("unwatch", "➖ Drop a keyword"),
-        BotCommand("searchchannel", "🔍 Search all joined channels"),
-        BotCommand("addchannel", "🔗 Join & track a new channel"),
-        BotCommand("untrackchannel", "🛑 Untrack a specific channel"),
-        BotCommand("stats", "⚙️ Status & uptime"),
-        BotCommand("pause", "⏸️ Pause monitoring"),
-        BotCommand("resume", "▶️ Resume monitoring"),
-        BotCommand("keyboard", "⌨️ Show/hide the quick buttons"),
-        BotCommand("cancel", "🚫 Cancel what I'm waiting for"),
-        BotCommand("help", "❓ How to use"),
-    ])
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("menu", "☰ Everything, as buttons"),
+            BotCommand("watchlist", "📋 Your keywords — edit or delete"),
+            BotCommand("watch", "➕ Add a keyword (I'll ask)"),
+            BotCommand("channels", "📢 Pick channels to monitor"),
+            BotCommand("deals", "🔥 Deals matched in the last 24h"),
+            BotCommand("channelreport", "📊 Which channels are worth keeping"),
+            BotCommand("muted", "🔇 What the mirror is hiding"),
+            BotCommand("testmatch", "🧪 Would this message alert? (I'll ask)"),
+            BotCommand("exclude", "🚫 Block terms for a keyword"),
+            BotCommand("synonyms", "💡 What a keyword actually matches"),
+            BotCommand("updatesynonyms", "✏️ Change a keyword's synonyms"),
+            BotCommand("unwatch", "➖ Drop a keyword"),
+            BotCommand("searchchannel", "🔍 Search all joined channels"),
+            BotCommand("addchannel", "🔗 Join & track a new channel"),
+            BotCommand("untrackchannel", "🛑 Untrack a specific channel"),
+            BotCommand("stats", "⚙️ Status & uptime"),
+            BotCommand("pause", "⏸️ Pause monitoring"),
+            BotCommand("resume", "▶️ Resume monitoring"),
+            BotCommand("keyboard", "⌨️ Show/hide the quick buttons"),
+            BotCommand("cancel", "🚫 Cancel what I'm waiting for"),
+            BotCommand("help", "❓ How to use"),
+        ])
+    except Exception as e:
+        logger.warning(f"Could not set bot commands menu: {_scrub_token(e)}")
     
     try:
         monitor = ChannelMonitor(application.bot)
@@ -2032,12 +2090,10 @@ def main():
         logger.error("BOT_TOKEN environment variable is missing!")
         return
 
-    application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
+    application = _build_application(
+        BOT_TOKEN,
+        post_init_cb=post_init,
+        post_shutdown_cb=post_shutdown,
     )
 
     # Handlers

@@ -1229,8 +1229,11 @@ async def _drive_one_message(db, text, watchlist, chat_id=-1001001):
     monitor._watchlist_cache = watchlist
     monitor._watchlist_cache_at = time.time()
     monitor._preview_cache = __import__('collections').OrderedDict()
+    monitor._preview_key_cache = {}
     monitor._mirror_tasks = set()
     monitor.mirror = Mirror(_Bot2(), db, owner_id=1)
+    monitor._deal_locks = {}
+    monitor._deal_locks_guard = asyncio.Lock()
 
     await monitor._handle_message(
         _FakeEvent(chat_id, text, _FakeChat('LOOT DEALS INDIA', 'lootdeals')))
@@ -1866,6 +1869,107 @@ async def test_static_text_is_valid_telegram_html():
           "found a 'Markdown' parse mode in bot.py")
 
 
+async def test_network_error_resilience():
+    """Transient NetworkError/TimedOut retries on send and registers polling error handlers."""
+    from telegram.error import NetworkError
+    from notifier import Notifier
+    from mirror import Mirror
+    import bot
+
+    # 1. Notifier retries once on transient NetworkError (e.g. httpx.ReadError).
+    attempts = {'n': 0}
+
+    class _FlakyBot:
+        async def send_message(self, **kwargs):
+            attempts['n'] += 1
+            if attempts['n'] == 1:
+                raise NetworkError('httpx.ReadError: ')
+
+    n = Notifier(_FlakyBot())
+    ok = await n.send_deal_alert(1, {
+        'product_name': 'Test Laptop', 'keyword': 'laptop', 'price': 49999,
+        'channel_name': '@deals', 'timestamp': time.time(),
+    })
+    check('notifier retries once on NetworkError and succeeds', ok is True and attempts['n'] == 2)
+
+    # 2. Mirror._throttled_send retries once on transient NetworkError.
+    mirror_attempts = {'n': 0}
+
+    class _FlakyMirrorBot:
+        async def send_message(self, **kwargs):
+            mirror_attempts['n'] += 1
+            if mirror_attempts['n'] == 1:
+                raise NetworkError('httpx.ReadError: ')
+            return True
+
+    m = Mirror(_FlakyMirrorBot(), db=None, owner_id=1)
+    res = await m._throttled_send(chat_id=1, text='hi')
+    check('mirror retries once on NetworkError and succeeds', res is True and mirror_attempts['n'] == 2)
+
+    # 3. _build_application configures extended timeouts and registers an error handler.
+    app = bot._build_application('123456:ABCDEF_dummy_token_for_tests_12345')
+    check('application registers error handler', len(app.error_handlers) >= 1)
+    check('get_updates read_timeout increased for cloud polling',
+          app.bot._request[1].read_timeout == 20.0,
+          f"got {app.bot._request[1].read_timeout!r}")
+
+    # 4. _telegram_error_handler handles NetworkError cleanly without raising.
+    class _Ctx:
+        error = NetworkError('httpx.ReadError: ')
+    await bot._telegram_error_handler(None, _Ctx())
+    check('_telegram_error_handler handles NetworkError cleanly', True)
+
+
+async def test_unauthorized_headless_session_fails_loudly():
+    """An expired SESSION_STRING fails with a clear error and reports disconnected."""
+    import channel_monitor as cm
+
+    class _FakeDb:
+        async def init(self):
+            pass
+
+    class _FakeClient:
+        def __init__(self):
+            self.connected = False
+
+        async def connect(self):
+            self.connected = True
+
+        async def is_user_authorized(self):
+            return False
+
+        async def disconnect(self):
+            self.connected = False
+
+        def is_connected(self):
+            return self.connected
+
+    mon = object.__new__(ChannelMonitor)
+    mon.db = _FakeDb()
+    mon.client = _FakeClient()
+    mon._authorized = False
+    mon.auth_failed = False
+    mon._handler_registered = False
+
+    saved = cm.SESSION_STRING
+    cm.SESSION_STRING = 'fake-expired-session'
+    raised = None
+    try:
+        await mon.start()
+    except RuntimeError as e:
+        raised = e
+    finally:
+        cm.SESSION_STRING = saved
+
+    check('expired headless session raises RuntimeError instead of EOFError',
+          raised is not None and 'SESSION_STRING' in str(raised),
+          f"got {raised!r}")
+    check('auth_failed is marked True', mon.auth_failed is True)
+    check('is_connected() is False when unauthorized', mon.is_connected() is False)
+    check('ensure_connected() skips reconnect loop while auth_failed',
+          await mon.ensure_connected() is False)
+
+
 async def main():
     tests = [
         test_main_installs_an_event_loop,
@@ -1913,6 +2017,8 @@ async def main():
         test_watchlist_view_offers_per_keyword_actions,
         test_special_characters_cannot_break_a_view,
         test_static_text_is_valid_telegram_html,
+        test_network_error_resilience,
+        test_unauthorized_headless_session_fails_loudly,
     ]
     for test in tests:
         print(f"\n{test.__name__}")

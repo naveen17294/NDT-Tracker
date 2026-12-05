@@ -34,6 +34,7 @@ import time
 from collections import OrderedDict
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.error import NetworkError, TimedOut
 
 from config import (
     MIRROR_MAX_TEXT,
@@ -294,7 +295,7 @@ class Mirror:
     # ══════════════════════════════════════
 
     async def _throttled_send(self, **kwargs):
-        """One send at a time, spaced by MIRROR_SEND_INTERVAL, with one 429 retry."""
+        """One send at a time, spaced by MIRROR_SEND_INTERVAL, with one 429 or network retry."""
         async with self._send_lock:
             gap = time.time() - self._last_send
             if gap < MIRROR_SEND_INTERVAL:
@@ -303,13 +304,18 @@ class Mirror:
                 result = await self.bot.send_message(**kwargs)
             except Exception as e:
                 retry_after = getattr(e, 'retry_after', None)
-                if retry_after is None:
+                if retry_after is not None:
+                    # Telegram told us exactly how long to wait; obeying it once is
+                    # cheaper than dropping the post.
+                    logger.warning(f"Mirror rate-limited, waiting {retry_after}s")
+                    await asyncio.sleep(float(retry_after) + 0.5)
+                    result = await self.bot.send_message(**kwargs)
+                elif isinstance(e, (NetworkError, TimedOut)):
+                    logger.warning(f"Mirror transient network error, retrying once: {e}")
+                    await asyncio.sleep(1.0)
+                    result = await self.bot.send_message(**kwargs)
+                else:
                     raise
-                # Telegram told us exactly how long to wait; obeying it once is
-                # cheaper than dropping the post.
-                logger.warning(f"Mirror rate-limited, waiting {retry_after}s")
-                await asyncio.sleep(float(retry_after) + 0.5)
-                result = await self.bot.send_message(**kwargs)
             self._last_send = time.time()
             return result
 

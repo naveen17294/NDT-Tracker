@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import sys
 import time
 from collections import OrderedDict
 
@@ -77,6 +78,9 @@ class ChannelMonitor:
         self.db = Database()
         self.notifier = Notifier(bot_instance)
         self.paused = False
+        self._authorized = False
+        self.auth_failed = False
+        self._handler_registered = False
         self._monitored_channel_ids = set()
 
         # Bot 2. Set by bot.py after the mirror's Telegram connection is up, and left
@@ -105,16 +109,11 @@ class ChannelMonitor:
         self._deal_locks: dict = {}
         self._deal_locks_guard = asyncio.Lock()  # protects the dict itself
 
-    async def start(self):
-        """Start the Telethon client and register event handlers."""
-        await self.db.init()
-        await self.client.start(phone=lambda: input('Enter phone number: '))
-        logger.info("Telethon client started")
+    def _register_message_handler(self):
+        """Attach Telethon's NewMessage handler once."""
+        if self._handler_registered:
+            return
 
-        # Load active channels
-        await self.refresh_channels()
-
-        # Register new message handler
         @self.client.on(events.NewMessage)
         async def on_new_message(event):
             try:
@@ -124,6 +123,34 @@ class ChannelMonitor:
                 # the whole monitor offline.
                 logger.exception(f"Error handling message: {e}")
 
+        self._handler_registered = True
+
+    async def start(self):
+        """Start the Telethon client and register event handlers."""
+        await self.db.init()
+        await self.client.connect()
+        if not await self.client.is_user_authorized():
+            if SESSION_STRING or not sys.stdin.isatty():
+                self._authorized = False
+                self.auth_failed = True
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                raise RuntimeError(
+                    "Telethon session is not authorized (SESSION_STRING expired or revoked). "
+                    "Regenerate it locally with `python generate_session.py` and update SESSION_STRING."
+                )
+            await self.client.start(phone=lambda: input('Enter phone number: '))
+
+        self._authorized = True
+        self.auth_failed = False
+        logger.info("Telethon client started")
+
+        # Load active channels
+        await self.refresh_channels()
+
+        self._register_message_handler()
         logger.info(f"Monitoring {len(self._monitored_channel_ids)} channels")
 
     async def refresh_channels(self):
@@ -620,9 +647,9 @@ class ChannelMonitor:
         logger.info("Monitoring resumed")
 
     def is_connected(self):
-        """True when the Telethon client still holds a live connection."""
+        """True when the Telethon client holds a live, authorized connection."""
         try:
-            return bool(self.client.is_connected())
+            return bool(self._authorized and self.client.is_connected())
         except Exception:
             return False
 
@@ -635,13 +662,28 @@ class ChannelMonitor:
         """
         if self.is_connected():
             return True
+        if self.auth_failed:
+            # Don't hammer Telegram every WATCHDOG_INTERVAL with a known-dead session.
+            return False
         logger.warning("Telethon client disconnected — reconnecting...")
         try:
             await self.client.connect()
             if not await self.client.is_user_authorized():
-                logger.error("Telethon reconnected but the session is no longer authorized.")
+                self._authorized = False
+                self.auth_failed = True
+                logger.error(
+                    "Telethon reconnected but the session is no longer authorized. "
+                    "Regenerate SESSION_STRING with `python generate_session.py`."
+                )
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
                 return False
+            self._authorized = True
+            self.auth_failed = False
             await self.refresh_channels()
+            self._register_message_handler()
             logger.info("✅ Telethon client reconnected")
             return True
         except Exception as e:
