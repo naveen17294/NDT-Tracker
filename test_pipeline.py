@@ -1563,10 +1563,11 @@ async def test_mirror_forces_the_product_preview():
     # older python-telegram-bot with no LinkPreviewOptions) still previews the item.
     body = m.format_post('Great deal today', 'LOOT DEALS',
                          'https://www.amazon.in/dp/B0CX23V2ZK', '₹41,999', 'Samsung TV')
-    check('the product link leads the message', body.startswith('🛒 <a href="https://www.amazon.in/dp/B0CX23V2ZK"'),
+    check('the product link leads the message',
+          body.startswith('<b><a href="https://www.amazon.in/dp/B0CX23V2ZK"'),
           f"got {body[:80]!r}")
     check('the price is shown', '₹41,999' in body)
-    check('the channel is credited', 'via LOOT DEALS' in body)
+    check('the channel is credited', 'LOOT DEALS' in body)
 
 
 async def test_mirror_text_cannot_break_telegram_html():
@@ -1590,6 +1591,99 @@ async def test_mirror_text_cannot_break_telegram_html():
     # The ampersand in the URL has to be escaped inside the href attribute too.
     check('the href is attribute-escaped', 'a=1&amp;b=2' in body,
           f"got {body[:120]!r}")
+
+
+async def test_mirror_modern_ui_formatting():
+    """Minimal, dynamic NDT2 formatting for single deals, MRP/discounts, and multi-link sales."""
+    from mirror import Mirror, store_from_url
+
+    m = Mirror(bot=None, db=None, owner_id=1)
+
+    # Store resolution covers real Indian deal shorteners including hyphen/double-i variants.
+    check('amzn-to.in maps to Amazon', store_from_url('https://amzn-to.in/W4Gz') == 'Amazon')
+    check('ajiio.co maps to Ajio', store_from_url('https://ajiio.co/TjZTLJ') == 'Ajio')
+    check('fkrt.it maps to Flipkart', store_from_url('https://fkrt.it/abc') == 'Flipkart')
+    check('unknown shortener falls back to Deal', store_from_url('https://bit.ly/xyz') == 'Deal')
+
+    # Single-product post: no redundant text, no bare shortlink, no generic "Open product".
+    watch_post = (
+        "Lee Cooper Multifunction Black Square Dial Men's Watch at ₹4,593\n\n"
+        "https://amzn-to.in/W4Gz"
+    )
+    watch_html = m.format_post(
+        watch_post, 'Crazziee Deals', 'https://amzn-to.in/W4Gz', price_str='₹4,593',
+    )
+    check('single product omits generic Open product', 'Open product' not in watch_html)
+    check('single product omits raw shortlink in body', 'https://amzn-to.in/W4Gz</b>' not in watch_html and watch_html.count('amzn-to.in/W4Gz') == 1,
+          f"got {watch_html!r}")
+    check('single product avoids duplicating title/price in blockquote',
+          '<blockquote>' not in watch_html, f"got {watch_html!r}")
+    check('single product credits store and channel', 'Amazon · Crazziee Deals' in watch_html,
+          f"got {watch_html!r}")
+    check('single product HTML is valid', not _html_problems(watch_html, 'watch'))
+
+    # Single-product post with MRP, discount pill, and real coupon note.
+    coupon_post = (
+        "Sony WH-1000XM5 at ₹24,990 (MRP ₹34,990)\n"
+        "Apply ₹2,000 coupon + HDFC card offer\n"
+        "https://amzn.to/sony"
+    )
+    coupon_html = m.format_post(
+        coupon_post, 'Loot Deals', 'https://amzn.to/sony',
+        price_str='₹24,990', original_price_str='₹34,990', discount='28% off',
+    )
+    check('coupon headline strips trailing price and MRP',
+          '>Sony WH-1000XM5</a></b>' in coupon_html, f"got {coupon_html!r}")
+    check('MRP renders struck through', '<s>₹34,990</s>' in coupon_html, f"got {coupon_html!r}")
+    check('discount renders as badge', '<code>28% OFF</code>' in coupon_html, f"got {coupon_html!r}")
+    check('coupon note survives inside blockquote',
+          '<blockquote>Apply ₹2,000 coupon + HDFC card offer</blockquote>' in coupon_html,
+          f"got {coupon_html!r}")
+    check('coupon post HTML is valid', not _html_problems(coupon_html, 'coupon'))
+
+    # Multi-link brand sale blast (Ajio layout from real channel traffic).
+    ajio_post = (
+        "Ajio | Brands ON SALE!!!!\n\n"
+        "Moschino, Love Moschino:\n\n"
+        "Min 60 Percent Off\n\n"
+        "https://ajiio.co/TjZTLJ\n\n"
+        "Fossil, Ted Smith sunglasses:\n\n"
+        "Min 60 Percent Off\n\n"
+        "https://ajiio.co/CLLjnb\n\n"
+        "M&S:\n\n"
+        "Min 50 Percent Off\n\n"
+        "https://ajiio.co/rHfNym\n\n"
+        "Raymond, Park Avenue, Parx:\n\n"
+        "Min 60 Percent Off\n\n"
+        "https://ajiio.co/pHKiKr"
+    )
+    ajio_html = m.format_post(ajio_post, 'Damn Deals', 'https://ajiio.co/TjZTLJ')
+    check('sale headline is cleaned', 'Ajio · Brands on Sale' in ajio_html, f"got {ajio_html!r}")
+    check('percent phrasing is compacted', 'Min 60% Off' in ajio_html and 'Percent' not in ajio_html)
+    check('ampersand brand is escaped cleanly', 'M&amp;S' in ajio_html, f"got {ajio_html!r}")
+    check('all 4 offers are counted', '4 offers' in ajio_html, f"got {ajio_html!r}")
+    check('raw URLs never appear as visible text', '>https://ajiio.co' not in ajio_html)
+    check('multi-link sale HTML is valid', not _html_problems(ajio_html, 'ajio'))
+
+    # Overflow past 6 offers collapses into an expandable blockquote.
+    many_lines = ['Ajio | Big Sale!!']
+    for i in range(1, 9):
+        many_lines.extend([f'Brand {i}:', f'Min {40 + i}% Off', f'https://ajiio.co/link{i}'])
+    many_html = m.format_post('\n'.join(many_lines), 'Deals Hub', 'https://ajiio.co/link1')
+    check('overflow offers use expandable blockquote',
+          '<blockquote expandable>' in many_html and '8 offers' in many_html,
+          f"got {many_html!r}")
+    check('overflow sale HTML is valid', not _html_problems(many_html, 'many'))
+
+    # Single-row action bar includes dynamic store URL button + feedback icons.
+    markup = m.keyboard('amazon:B0CX23V2ZK', -1001234567890, product_url='https://amzn-to.in/W4Gz')
+    row = markup.inline_keyboard[0]
+    check('action bar has 3 compact buttons', len(row) == 3, f"got {len(row)}")
+    check('first button links to detected store',
+          row[0].text == '↗ Amazon' and row[0].url == 'https://amzn-to.in/W4Gz')
+    check('feedback buttons keep compact icons and callback data',
+          row[1].text == '👍' and row[1].callback_data == 'mm_u_-1001234567890'
+          and row[2].text == '👎' and row[2].callback_data.startswith('mm_d_-1001234567890_'))
 
 
 class _FakeMessage:
@@ -2326,6 +2420,7 @@ async def main():
         test_mirror_button_callbacks_fit_and_round_trip,
         test_mirror_forces_the_product_preview,
         test_mirror_text_cannot_break_telegram_html,
+        test_mirror_modern_ui_formatting,
         test_bare_commands_ask_instead_of_erroring,
         test_interface_wiring_has_no_dead_buttons,
         test_watchlist_view_offers_per_keyword_actions,

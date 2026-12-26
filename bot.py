@@ -1733,7 +1733,7 @@ async def mirror_start_command(update: Update, context: ContextTypes.DEFAULT_TYP
         "🪞 <b>NDT MIRROR</b>\n\n"
         "Everything the tracked channels post lands here, with previews on — "
         "except what you mute.\n\n"
-        "👎 <b>Not interested</b> hides that product for good, then offers a word "
+        "👎 hides that product for good, then offers a word "
         "to mute the whole category.\n\n"
         "Manage what's muted with /muted in the main bot.",
         parse_mode='HTML')

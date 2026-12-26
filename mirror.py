@@ -32,6 +32,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
+from urllib.parse import urlparse
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import NetworkError, TimedOut
@@ -65,18 +66,351 @@ _STOPWORDS = {
     'upto', 'rs', 'inr', 'mrp', 'discount', 'coupon', 'apply', 'use', 'code',
     'shop', 'online', 'india', 'amazon', 'flipkart', 'myntra', 'ajio', 'meesho',
     'https', 'http', 'www', 'com', 'more', 'per', 'pack', 'set', 'combo',
+    'via', 'min', 'percent', 'open', 'product',
+}
+
+# Words ignored when checking if a body line just repeats the headline + price.
+_REDUNDANT_FILLER = {
+    'at', 'for', 'just', 'only', 'now', 'rs', 'inr', 'mrp', 'was', 'price',
+    'deal', 'offer', 'off', 'percent', 'on', 'the', 'a', 'an', 'in', 'to',
+    'from', 'via', 'buy', 'get', 'live', 'here', 'link', 'check',
 }
 
 _WORD = re.compile(r'[a-z][a-z0-9]{2,}')
+_TOKEN = re.compile(r'[a-z0-9]+')
+_URL_RE = re.compile(r'https?://[^\s<>"]+', re.IGNORECASE)
+_PERCENT_WORDS_RE = re.compile(r'\b(\d{1,2})\s+percent\s+off\b', re.IGNORECASE)
+_EXCESS_BANG_RE = re.compile(r'!{2,}')
+_EXCESS_Q_RE = re.compile(r'\?{2,}')
+_TRAILING_MRP_RE = re.compile(
+    r'\s*\(\s*(?:MRP|M\.R\.P\.?|was|orig(?:inal)?)\s*[:.]?\s*(?:₹|rs\.?|inr)?\s*[\d,]+(?:\.\d{1,2})?[^)]*\)\s*[!.]*\s*$',
+    re.IGNORECASE,
+)
+_TRAILING_PRICE_RE = re.compile(
+    r'\s*(?:[|\-–—:,]\s*)?(?:\b(?:at|for|just|only|now|price)\b\s*)?'
+    r'(?:₹|rs\.?|inr)\s*[\d,]+(?:\.\d{1,2})?\s*[!.]*\s*$',
+    re.IGNORECASE,
+)
+
+# Common Indian e-commerce domains & shorteners -> crisp display label.
+# Order matters where substrings overlap.
+_STORE_LABELS = (
+    ('amzn-to.', 'Amazon'),
+    ('amzn.to', 'Amazon'),
+    ('amazon.', 'Amazon'),
+    ('fkrt.', 'Flipkart'),
+    ('flipkart.', 'Flipkart'),
+    ('ajiio.', 'Ajio'),
+    ('ajio.', 'Ajio'),
+    ('myntr.', 'Myntra'),
+    ('myntra.', 'Myntra'),
+    ('meesho.', 'Meesho'),
+    ('nykaa.', 'Nykaa'),
+    ('tatacliq.', 'Tata CLiQ'),
+    ('croma.', 'Croma'),
+    ('reliancedigital.', 'Reliance'),
+    ('jiomart.', 'JioMart'),
+    ('snapdeal.', 'Snapdeal'),
+    ('firstcry.', 'FirstCry'),
+    ('bigbasket.', 'BigBasket'),
+    ('boat-lifestyle.', 'boAt'),
+    ('gonoise.', 'Noise'),
+    ('samsung.', 'Samsung'),
+    ('apple.', 'Apple'),
+    ('oneplus.', 'OnePlus'),
+    ('adidas.', 'Adidas'),
+    ('nike.', 'Nike'),
+    ('puma.', 'Puma'),
+    ('lifestylestores.', 'Lifestyle'),
+    ('shoppersstop.', 'Shoppers Stop'),
+    ('pepperfry.', 'Pepperfry'),
+    ('decathlon.', 'Decathlon'),
+    ('swiggy.', 'Swiggy'),
+    ('zomato.', 'Zomato'),
+    ('blinkit.', 'Blinkit'),
+    ('zepto', 'Zepto'),
+)
+
+# Headline words softened from screaming ALL CAPS while preserving brand acronyms.
+_SOFTEN_CAPS = {
+    'SALE': 'Sale',
+    'DEAL': 'Deal',
+    'DEALS': 'Deals',
+    'BRANDS': 'Brands',
+    'OFFER': 'Offer',
+    'OFFERS': 'Offers',
+    'LOOT': 'Loot',
+    'LIVE': 'Live',
+    'NOW': 'Now',
+    'ON': 'on',
+    'AT': 'at',
+    'FOR': 'for',
+    'OF': 'of',
+    'IN': 'in',
+    'TO': 'to',
+    'MIN': 'Min',
+    'MAX': 'Max',
+    'FLAT': 'Flat',
+    'UPTO': 'Upto',
+    'OFF': 'Off',
+    'ONLY': 'Only',
+    'BEST': 'Best',
+    'MEGA': 'Mega',
+    'SUPER': 'Super',
+    'HURRY': 'Hurry',
+    'LIMITED': 'Limited',
+    'STOCK': 'Stock',
+}
+
+_HEADER_HINTS = (
+    '|', 'sale', 'deals', 'deal', 'brands', 'offers', 'offer', 'loot',
+    'festival', 'collection', 'picks', 'drop', 'drops', 'live', 'min ',
+)
 
 # Telegram caps callback_data at 64 bytes. Everything below is built to fit, and
 # _fits() is the guard for the cases that cannot be predicted (a long generic URL
 # key, an unusually long word).
 _CALLBACK_LIMIT = 64
+_VISIBLE_OFFERS = 6
+_BLOCKQUOTE_EXPAND_CHARS = 220
+_BLOCKQUOTE_EXPAND_LINES = 4
+_TELEGRAM_SAFE_LIMIT = 3900
 
 
 def _fits(data):
     return len(data.encode('utf-8')) <= _CALLBACK_LIMIT
+
+
+def store_from_url(url):
+    """Return a clean store name for a product URL, or 'Deal' when unknown."""
+    if not url:
+        return 'Deal'
+    try:
+        host = (urlparse(url).netloc or '').lower()
+    except Exception:
+        return 'Deal'
+    for prefix in ('www.', 'm.', 'dl.'):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    for pattern, label in _STORE_LABELS:
+        if pattern in host:
+            return label
+    return 'Deal'
+
+
+def _normalize_copy(text):
+    """Calm noisy marketing punctuation and verbose percent phrasing."""
+    if not text:
+        return ''
+    cleaned = _PERCENT_WORDS_RE.sub(r'\1% Off', text)
+    cleaned = _EXCESS_BANG_RE.sub('', cleaned)
+    cleaned = _EXCESS_Q_RE.sub('?', cleaned)
+    return cleaned
+
+
+def _clean_headline(raw):
+    """Turn a noisy channel header into a crisp, minimal title."""
+    if not raw:
+        return ''
+    text = _normalize_copy(raw)
+    text = re.sub(r'\s*\|\s*', ' · ', text)
+    text = re.sub(r'\s+', ' ', text).strip(' \t\r\n·-:—–')
+    words = text.split(' ')
+    softened = []
+    for idx, word in enumerate(words):
+        stripped = word.strip('.,!?;:')
+        if stripped in _SOFTEN_CAPS:
+            replacement = _SOFTEN_CAPS[stripped]
+            # Keep first word capitalized (e.g. "On" instead of "on").
+            if idx == 0 and replacement[0].islower():
+                replacement = replacement.capitalize()
+            softened.append(word.replace(stripped, replacement, 1))
+        else:
+            softened.append(word)
+    result = ' '.join(softened).strip()
+    return truncate(result, 90)
+
+
+def _strip_urls(text):
+    return _URL_RE.sub('', text or '')
+
+
+def _clean_label(raw):
+    text = _normalize_copy(raw)
+    text = re.sub(r'\s+', ' ', text).strip(' \t\r\n:-–—|,')
+    return text
+
+
+def _is_header_candidate(line):
+    lower = line.lower()
+    if len(line) > 80 or line.rstrip().endswith(':'):
+        return False
+    return any(hint in lower for hint in _HEADER_HINTS)
+
+
+def _parse_link_list(text):
+    """
+    Detect multi-link promo posts (like Ajio brand-sale lists) and structure them.
+
+    Returns (headline, items) where items is a list of (label, detail, url).
+    Returns (None, []) when the message does not look like a multi-link list.
+    """
+    if not text:
+        return None, []
+
+    non_empty = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not non_empty:
+        return None, []
+
+    items = []
+    buffer = []
+    headline = None
+
+    for line in non_empty:
+        found = _URL_RE.findall(line)
+        if not found:
+            buffer.append(line)
+            continue
+
+        # Handle inline text + URL on the same line (e.g. "Nike 50% off https://...")
+        inline_text = _clean_label(_strip_urls(line))
+        # Deduplicate repeated URLs inside the same line while preserving order.
+        if len(found) == 1:
+            url = found[0].rstrip('.,);]')
+            segment = list(buffer)
+            buffer.clear()
+
+            if not items and len(segment) >= 2 and _is_header_candidate(segment[0]):
+                headline = _clean_headline(segment.pop(0))
+
+            if inline_text:
+                segment.append(inline_text)
+
+            cleaned_parts = [_clean_label(p) for p in segment]
+            cleaned_parts = [p for p in cleaned_parts if p]
+
+            if not cleaned_parts:
+                items.append((store_from_url(url), '', url))
+            elif len(cleaned_parts) == 1:
+                items.append((cleaned_parts[0], '', url))
+            else:
+                items.append((cleaned_parts[0], ' · '.join(cleaned_parts[1:]), url))
+        else:
+            # Multiple URLs packed on one line — flush buffer as headline if unused.
+            if not items and buffer and headline is None:
+                headline = _clean_headline(buffer[0])
+            buffer.clear()
+            for raw_url in found:
+                url = raw_url.rstrip('.,);]')
+                items.append((store_from_url(url), '', url))
+
+    # Avoid misclassifying a post with only one link or mostly unlabeled links.
+    if len(items) < 2:
+        return None, []
+
+    meaningful = sum(1 for label, detail, _ in items if label and label != 'Deal')
+    if meaningful < 2:
+        return None, []
+
+    # If the very first item absorbed the headline implicitly, keep headline clean.
+    if not headline and items and items[0][1] and _is_header_candidate(items[0][0]):
+        first_label, first_detail, first_url = items[0]
+        parts = [p.strip() for p in first_detail.split(' · ') if p.strip()]
+        if len(parts) >= 2:
+            headline = _clean_headline(first_label)
+            items[0] = (parts[0], ' · '.join(parts[1:]), first_url)
+
+    return headline, items
+
+
+def _tokenize(text):
+    return {t for t in _TOKEN.findall((text or '').lower()) if len(t) >= 2}
+
+
+def _derive_headline(text, preview_title, store):
+    """Pick the cleanest single-line headline for a single-product post."""
+    if preview_title:
+        return _clean_headline(preview_title)
+    for raw_line in (text or '').splitlines():
+        stripped = _strip_urls(raw_line).strip()
+        if not stripped:
+            continue
+        without_price = stripped
+        for _ in range(3):
+            updated = _TRAILING_MRP_RE.sub('', without_price)
+            updated = _TRAILING_PRICE_RE.sub('', updated).strip()
+            if updated == without_price:
+                break
+            without_price = updated
+        candidate = _clean_headline(without_price or stripped)
+        if candidate:
+            return candidate
+    return f'{store} Deal' if store and store != 'Deal' else 'View Deal'
+
+
+def _extract_extra_body(text, headline, price_str=None, original_price_str=None,
+                        discount=None):
+    """
+    Keep only lines that add real info beyond the headline, price, and raw URLs.
+
+    Channel posts routinely repeat "<Product Title> at ₹4,593\\nhttps://amzn-to.in/x".
+    When the preview card, headline, and price badge already show that, repeating it
+    makes the feed noisy. Coupon codes, bank offers, and specs survive intact.
+    """
+    if not text:
+        return ''
+
+    known_tokens = _tokenize(' '.join(filter(None, [
+        headline, price_str, original_price_str, discount,
+    ]))) | _REDUNDANT_FILLER
+    # Also include comma-stripped numbers from prices (e.g. '4593' for '₹4,593').
+    for p in (price_str, original_price_str):
+        if p:
+            digits = re.sub(r'[^\d]', '', p)
+            if digits:
+                known_tokens.add(digits)
+
+    kept_lines = []
+    for raw_line in text.splitlines():
+        line = _strip_urls(raw_line)
+        line = _normalize_copy(line)
+        line = re.sub(r'[ \t]+', ' ', line).strip()
+        if not line:
+            if kept_lines and kept_lines[-1] != '':
+                kept_lines.append('')
+            continue
+
+        # Normalize comma-separated numbers inside the line so '4,593' matches '4593'.
+        comparable = re.sub(r'(\d),(\d)', r'\1\2', line)
+        tokens = _tokenize(comparable)
+        if not tokens:
+            continue
+        novel = tokens - known_tokens
+        overlap_ratio = 1.0 - (len(novel) / len(tokens))
+        if overlap_ratio >= 0.85 and len(novel) <= 1:
+            continue
+        kept_lines.append(line)
+
+    while kept_lines and kept_lines[-1] == '':
+        kept_lines.pop()
+    while kept_lines and kept_lines[0] == '':
+        kept_lines.pop(0)
+
+    body = '\n'.join(kept_lines)
+    if len(body) > MIRROR_MAX_TEXT:
+        body = truncate(body, MIRROR_MAX_TEXT)
+    return body
+
+
+def _format_blockquote(text):
+    """Wrap extra details in a compact or expandable Telegram blockquote."""
+    if not text:
+        return ''
+    escaped = html.escape(text)
+    line_count = text.count('\n') + 1
+    if len(text) > _BLOCKQUOTE_EXPAND_CHARS or line_count > _BLOCKQUOTE_EXPAND_LINES:
+        return f'<blockquote expandable>{escaped}</blockquote>'
+    return f'<blockquote>{escaped}</blockquote>'
 
 
 def mute_word_candidates(title, limit=4):
@@ -213,27 +547,31 @@ class Mirror:
             return token
         return None
 
-    def keyboard(self, product_key, channel_id):
+    def keyboard(self, product_key, channel_id, product_url=None):
         """
-        👍 / 👎 for a fresh mirror post.
+        Compact single-row action bar: [ ↗ Store ] [ 👍 ] [ 👎 ].
 
-        Both buttons carry the channel id so a vote can be credited to the channel
-        without storing anything about the post; 👎 carries the product identity as
-        well, because it has to mute the item too. bot.py's mirror_button parses
-        'mm_d_<channel_id>_<handle>' — keep the two in step.
+        Both feedback buttons carry the channel id so a vote can be credited to the
+        channel without storing anything about the post; 👎 carries the product
+        identity as well, because it has to mute the item too. bot.py's mirror_button
+        parses 'mm_d_<channel_id>_<handle>' — keep the two in step.
         """
         row = []
+        if product_url and product_url.startswith(('http://', 'https://')):
+            store = store_from_url(product_url)
+            row.append(InlineKeyboardButton(f'↗ {store}', url=product_url))
+
         # 0 stands in for "channel unknown", and the handler skips the channel vote
         # rather than inventing a counter row for a channel that does not exist.
         channel = 0 if channel_id is None else channel_id
 
         if channel_id is not None:
-            row.append(InlineKeyboardButton('👍 Good', callback_data=f'mm_u_{channel}'))
+            row.append(InlineKeyboardButton('👍', callback_data=f'mm_u_{channel}'))
         if product_key:
             handle = self._token_for(product_key, channel)
             data = f'mm_d_{channel}_{handle}'
             if _fits(data):
-                row.append(InlineKeyboardButton('👎 Not interested', callback_data=data))
+                row.append(InlineKeyboardButton('👎', callback_data=data))
         if not row:
             return None
         return InlineKeyboardMarkup([row])
@@ -252,43 +590,127 @@ class Mirror:
             if _fits(data):
                 buttons.append(InlineKeyboardButton(f'🔇 {word}', callback_data=data))
         rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-        rows.append([InlineKeyboardButton('✓ Just this product', callback_data='mm_done')])
+        rows.append([InlineKeyboardButton('✓ Only this item', callback_data='mm_done')])
         return InlineKeyboardMarkup(rows)
 
     # ══════════════════════════════════════
     #  Formatting
     # ══════════════════════════════════════
 
-    def format_post(self, text, channel_name, product_url, price_str=None,
-                    preview_title=None):
-        """
-        The mirrored post.
-
-        Kept close to the original — this is a mirror, not a rewrite. The product
-        link leads so it is the first thing tappable, the channel's own words follow
-        so nothing is lost in translation, and the source channel is a footer rather
-        than a headline.
-        """
-        lines = []
-
-        if product_url:
-            label = html.escape(truncate(preview_title, 60)) if preview_title else 'Open product'
-            lines.append(f'🛒 <a href="{html.escape(product_url, quote=True)}">{label}</a>')
-
+    @staticmethod
+    def _format_price_strip(price_str=None, original_price_str=None, discount=None):
+        """Build a crisp price / strikethrough MRP / discount pill line."""
+        parts = []
         if price_str:
-            lines.append(f'💰 <b>{html.escape(price_str)}</b>')
+            parts.append(f'<b>{html.escape(price_str)}</b>')
+        if original_price_str and original_price_str != price_str:
+            parts.append(f'<s>{html.escape(original_price_str)}</s>')
+        if discount:
+            parts.append(f'<code>{html.escape(discount.upper())}</code>')
+        return '  '.join(parts)
 
-        body = (text or '').strip()
-        if body:
-            clipped = body[:MIRROR_MAX_TEXT]
-            if len(body) > MIRROR_MAX_TEXT:
-                clipped += '…'
-            lines.append(f'\n{html.escape(clipped)}')
+    @staticmethod
+    def _format_offer_line(label, detail, url):
+        safe_url = html.escape(url, quote=True)
+        safe_label = html.escape(truncate(label, 70))
+        if detail:
+            return f'• <a href="{safe_url}">{safe_label}</a> — <b>{html.escape(truncate(detail, 50))}</b>'
+        return f'• <a href="{safe_url}">{safe_label}</a>'
 
+    def _format_footer(self, channel_name, store=None, offer_count=0, headline=''):
+        meta = []
+        if store and store != 'Deal':
+            hl_lower = (headline or '').lower()
+            ch_lower = (channel_name or '').lower()
+            if store.lower() not in hl_lower and store.lower() not in ch_lower:
+                meta.append(html.escape(store))
         if channel_name:
-            lines.append(f'\n<i>via {html.escape(channel_name)}</i>')
+            meta.append(html.escape(channel_name))
+        if offer_count >= 2:
+            meta.append(f'{offer_count} offers')
+        return f'<i>{" · ".join(meta)}</i>' if meta else ''
 
-        return '\n'.join(lines) if lines else ''
+    def format_post(self, text, channel_name, product_url, price_str=None,
+                    preview_title=None, original_price_str=None, discount=None):
+        """
+        Render a minimal, modern Telegram HTML card for the mirror feed.
+
+        Two adaptive layouts:
+          1. Multi-link collection (e.g. brand sales): clean inline-linked bullets,
+             no bare shortlinks, overflow tucked into an expandable blockquote.
+          2. Single-product deal: clickable headline leading the message (so older
+             PTB fallbacks still preview the product), price + MRP + discount pill,
+             optional blockquote only when the post has extra info (coupon / bank
+             offer / specs), and a subtle metadata footer.
+        """
+        store = store_from_url(product_url)
+        headline_raw, items = _parse_link_list(text)
+
+        # ── Layout 1: Multi-link brand / collection sale ──
+        if len(items) >= 2:
+            primary_url = product_url or items[0][2]
+            headline = headline_raw or _clean_headline(preview_title) or (
+                f'{store} Offers' if store != 'Deal' else 'Featured Offers'
+            )
+            blocks = [f'<b><a href="{html.escape(primary_url, quote=True)}">{html.escape(headline)}</a></b>']
+
+            visible_lines = [
+                self._format_offer_line(lbl, det, url)
+                for lbl, det, url in items[:_VISIBLE_OFFERS]
+            ]
+            blocks.append('\n'.join(visible_lines))
+
+            extra_items = items[_VISIBLE_OFFERS:]
+            if extra_items:
+                extra_lines = [
+                    self._format_offer_line(lbl, det, url)
+                    for lbl, det, url in extra_items
+                ]
+                blocks.append(f'<blockquote expandable>{chr(10).join(extra_lines)}</blockquote>')
+
+            footer = self._format_footer(
+                channel_name, store=store, offer_count=len(items), headline=headline,
+            )
+            if footer:
+                blocks.append(footer)
+
+            rendered = '\n\n'.join(blocks)
+            if len(rendered) > _TELEGRAM_SAFE_LIMIT:
+                rendered = '\n\n'.join([blocks[0], blocks[1]] + ([footer] if footer else []))
+            return rendered
+
+        # ── Layout 2: Single-product deal (or linkless fallback) ──
+        headline = _derive_headline(text, preview_title, store)
+        blocks = []
+        if product_url:
+            blocks.append(
+                f'<b><a href="{html.escape(product_url, quote=True)}">{html.escape(headline)}</a></b>'
+            )
+        else:
+            blocks.append(f'<b>{html.escape(headline)}</b>')
+
+        detail_lines = []
+        price_strip = self._format_price_strip(price_str, original_price_str, discount)
+        if price_strip:
+            detail_lines.append(price_strip)
+
+        extra_body = _extract_extra_body(
+            text, headline,
+            price_str=price_str,
+            original_price_str=original_price_str,
+            discount=discount,
+        )
+        if extra_body:
+            detail_lines.append(_format_blockquote(extra_body))
+
+        footer = self._format_footer(channel_name, store=store, headline=headline)
+        if footer:
+            detail_lines.append(footer)
+
+        if detail_lines:
+            blocks.append('\n'.join(detail_lines))
+
+        return '\n\n'.join(blocks) if blocks else ''
 
     # ══════════════════════════════════════
     #  Sending
@@ -337,7 +759,8 @@ class Mirror:
         return {'disable_web_page_preview': False}
 
     async def handle(self, text, urls, channel_id, channel_name,
-                     price_str=None, preview_title=None, product_keys=None):
+                     price_str=None, preview_title=None, product_keys=None,
+                     original_price_str=None, discount=None):
         """
         Mirror one channel post. Returns True only when a message actually went out.
 
@@ -386,8 +809,10 @@ class Mirror:
             logger.error(f"Could not check mirror dedup: {e}")
 
         product_url = urls[0] if urls else None
-        message = self.format_post(text, channel_name, product_url, price_str,
-                                   preview_title)
+        message = self.format_post(
+            text, channel_name, product_url, price_str, preview_title,
+            original_price_str=original_price_str, discount=discount,
+        )
         if not message:
             return False
 
@@ -396,7 +821,9 @@ class Mirror:
                 chat_id=self.owner_id,
                 text=message,
                 parse_mode='HTML',
-                reply_markup=self.keyboard(keys[0] if keys else None, channel_id),
+                reply_markup=self.keyboard(
+                    keys[0] if keys else None, channel_id, product_url=product_url,
+                ),
                 **self._preview_kwargs(product_url),
             )
         except Exception as e:

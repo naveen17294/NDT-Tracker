@@ -497,6 +497,11 @@ class ChannelMonitor:
             channel_id=monitored_id,
             channel_name=channel_name,
             price_str=format_price(price_info['price']) if price_info['price'] else None,
+            original_price_str=(
+                format_price(price_info['original_price'])
+                if price_info.get('original_price') else None
+            ),
+            discount=price_info.get('discount') or None,
             preview_title=preview_title or None,
             product_keys=product_keys,
         )
