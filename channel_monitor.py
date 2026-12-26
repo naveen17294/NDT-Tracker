@@ -491,6 +491,11 @@ class ChannelMonitor:
         # Ahead of the watchlist on purpose. Bot 2's job is the opposite of bot 1's:
         # it sends everything except what you muted, so it must not be gated on a
         # keyword matching, and it must still run when the watchlist is empty.
+        mirror_msg_link = (
+            f"https://t.me/{channel_username[1:]}/{event.message.id}"
+            if hasattr(event.message, 'id') and channel_username.startswith('@')
+            else None
+        )
         self._spawn_mirror(
             text=text,
             urls=urls,
@@ -504,6 +509,7 @@ class ChannelMonitor:
             discount=price_info.get('discount') or None,
             preview_title=preview_title or None,
             product_keys=product_keys,
+            message_link=mirror_msg_link,
         )
 
         watchlist = await self._get_watchlist()

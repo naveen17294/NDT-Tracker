@@ -1563,9 +1563,11 @@ async def test_mirror_forces_the_product_preview():
     # older python-telegram-bot with no LinkPreviewOptions) still previews the item.
     body = m.format_post('Great deal today', 'LOOT DEALS',
                          'https://www.amazon.in/dp/B0CX23V2ZK', '₹41,999', 'Samsung TV')
-    check('the product link leads the message',
-          body.startswith('<b><a href="https://www.amazon.in/dp/B0CX23V2ZK"'),
-          f"got {body[:80]!r}")
+    check('the NDT header is present', 'N D T   M I R R O R' in body)
+    check('the first hyperlink in the message is the product url',
+          'href="https://www.amazon.in/dp/B0CX23V2ZK"' in body
+          and body.index('href="https://www.amazon.in/dp/B0CX23V2ZK"') == body.index('href="'),
+          f"got {body[:120]!r}")
     check('the price is shown', '₹41,999' in body)
     check('the channel is credited', 'LOOT DEALS' in body)
 
@@ -1605,24 +1607,27 @@ async def test_mirror_modern_ui_formatting():
     check('fkrt.it maps to Flipkart', store_from_url('https://fkrt.it/abc') == 'Flipkart')
     check('unknown shortener falls back to Deal', store_from_url('https://bit.ly/xyz') == 'Deal')
 
-    # Single-product post: no redundant text, no bare shortlink, no generic "Open product".
+    # Single-product post: matches NDT style, no redundant blockquote or raw shortlink.
     watch_post = (
         "Lee Cooper Multifunction Black Square Dial Men's Watch at ₹4,593\n\n"
         "https://amzn-to.in/W4Gz"
     )
     watch_html = m.format_post(
         watch_post, 'Crazziee Deals', 'https://amzn-to.in/W4Gz', price_str='₹4,593',
+        message_link='https://t.me/crazzieedeals/123',
     )
+    check('single product uses NDT mirror banner', '⚡ <b>N D T   M I R R O R</b> ⚡' in watch_html)
     check('single product omits generic Open product', 'Open product' not in watch_html)
-    check('single product omits raw shortlink in body', 'https://amzn-to.in/W4Gz</b>' not in watch_html and watch_html.count('amzn-to.in/W4Gz') == 1,
-          f"got {watch_html!r}")
+    check('single product omits raw shortlink text', '>https://amzn-to.in' not in watch_html)
     check('single product avoids duplicating title/price in blockquote',
           '<blockquote>' not in watch_html, f"got {watch_html!r}")
-    check('single product credits store and channel', 'Amazon · Crazziee Deals' in watch_html,
-          f"got {watch_html!r}")
+    check('single product uses NDT Node line with store',
+          '📡 Node: Crazziee Deals · Amazon' in watch_html, f"got {watch_html!r}")
+    check('single product includes Access Payload and View Source',
+          'Access Payload' in watch_html and 'View Source' in watch_html)
     check('single product HTML is valid', not _html_problems(watch_html, 'watch'))
 
-    # Single-product post with MRP, discount pill, and real coupon note.
+    # Single-product post with MRP, discount, and real coupon note.
     coupon_post = (
         "Sony WH-1000XM5 at ₹24,990 (MRP ₹34,990)\n"
         "Apply ₹2,000 coupon + HDFC card offer\n"
@@ -1634,8 +1639,9 @@ async def test_mirror_modern_ui_formatting():
     )
     check('coupon headline strips trailing price and MRP',
           '>Sony WH-1000XM5</a></b>' in coupon_html, f"got {coupon_html!r}")
-    check('MRP renders struck through', '<s>₹34,990</s>' in coupon_html, f"got {coupon_html!r}")
-    check('discount renders as badge', '<code>28% OFF</code>' in coupon_html, f"got {coupon_html!r}")
+    check('price line matches NDT format',
+          '💎 <b>₹24,990</b> (MRP ₹34,990 — 28% off)' in coupon_html,
+          f"got {coupon_html!r}")
     check('coupon note survives inside blockquote',
           '<blockquote>Apply ₹2,000 coupon + HDFC card offer</blockquote>' in coupon_html,
           f"got {coupon_html!r}")

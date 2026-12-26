@@ -631,20 +631,21 @@ class Mirror:
         return f'<i>{" · ".join(meta)}</i>' if meta else ''
 
     def format_post(self, text, channel_name, product_url, price_str=None,
-                    preview_title=None, original_price_str=None, discount=None):
+                    preview_title=None, original_price_str=None, discount=None,
+                    message_link=None):
         """
-        Render a minimal, modern Telegram HTML card for the mirror feed.
+        Render an NDT-styled Telegram HTML card for the mirror feed.
 
-        Two adaptive layouts:
-          1. Multi-link collection (e.g. brand sales): clean inline-linked bullets,
-             no bare shortlinks, overflow tucked into an expandable blockquote.
-          2. Single-product deal: clickable headline leading the message (so older
-             PTB fallbacks still preview the product), price + MRP + discount pill,
-             optional blockquote only when the post has extra info (coupon / bank
-             offer / specs), and a subtle metadata footer.
+        Matches bot 1's visual system (`⚡ N D T`, `💠` title, `<blockquote>`,
+        `💎` price, `📡 Node:`, `🔗 Access Payload`, `💬 View Source`) while
+        keeping multi-link blasts clean with inline-linked bullets and no bare
+        shortlink clutter.
         """
         store = store_from_url(product_url)
         headline_raw, items = _parse_link_list(text)
+
+        # ── Header (matches NDT bot 1) ──
+        lines = ['⚡ <b>N D T   M I R R O R</b> ⚡\n']
 
         # ── Layout 1: Multi-link brand / collection sale ──
         if len(items) >= 2:
@@ -652,47 +653,46 @@ class Mirror:
             headline = headline_raw or _clean_headline(preview_title) or (
                 f'{store} Offers' if store != 'Deal' else 'Featured Offers'
             )
-            blocks = [f'<b><a href="{html.escape(primary_url, quote=True)}">{html.escape(headline)}</a></b>']
-
-            visible_lines = [
-                self._format_offer_line(lbl, det, url)
-                for lbl, det, url in items[:_VISIBLE_OFFERS]
-            ]
-            blocks.append('\n'.join(visible_lines))
-
-            extra_items = items[_VISIBLE_OFFERS:]
-            if extra_items:
-                extra_lines = [
-                    self._format_offer_line(lbl, det, url)
-                    for lbl, det, url in extra_items
-                ]
-                blocks.append(f'<blockquote expandable>{chr(10).join(extra_lines)}</blockquote>')
-
-            footer = self._format_footer(
-                channel_name, store=store, offer_count=len(items), headline=headline,
+            lines.append(
+                f'💠 <b><a href="{html.escape(primary_url, quote=True)}">{html.escape(headline)}</a></b>'
             )
-            if footer:
-                blocks.append(footer)
 
-            rendered = '\n\n'.join(blocks)
+            offer_lines = [
+                self._format_offer_line(lbl, det, url)
+                for lbl, det, url in items
+            ]
+            joined_offers = '\n'.join(offer_lines)
+            if len(items) > _VISIBLE_OFFERS or len(joined_offers) > _BLOCKQUOTE_EXPAND_CHARS:
+                lines.append(f'<blockquote expandable>{joined_offers}</blockquote>\n')
+            else:
+                lines.append(f'<blockquote>{joined_offers}</blockquote>\n')
+
+            lines.append(f'💎 <i>{len(items)} offers — check links</i>')
+            node = self._format_node(channel_name, store=store, headline=headline)
+            if node:
+                lines.append(f'📡 Node: {node}\n')
+            else:
+                lines.append('')
+
+            lines.append(f'🔗 <a href="{html.escape(primary_url, quote=True)}">Access Payload</a>')
+            if message_link:
+                lines.append(f'💬 <a href="{html.escape(message_link, quote=True)}">View Source</a>')
+
+            rendered = '\n'.join(lines)
             if len(rendered) > _TELEGRAM_SAFE_LIMIT:
-                rendered = '\n\n'.join([blocks[0], blocks[1]] + ([footer] if footer else []))
+                trimmed = '\n'.join(offer_lines[:_VISIBLE_OFFERS])
+                lines[2] = f'<blockquote>{trimmed}</blockquote>\n'
+                rendered = '\n'.join(lines)
             return rendered
 
         # ── Layout 2: Single-product deal (or linkless fallback) ──
         headline = _derive_headline(text, preview_title, store)
-        blocks = []
         if product_url:
-            blocks.append(
-                f'<b><a href="{html.escape(product_url, quote=True)}">{html.escape(headline)}</a></b>'
+            lines.append(
+                f'💠 <b><a href="{html.escape(product_url, quote=True)}">{html.escape(headline)}</a></b>'
             )
         else:
-            blocks.append(f'<b>{html.escape(headline)}</b>')
-
-        detail_lines = []
-        price_strip = self._format_price_strip(price_str, original_price_str, discount)
-        if price_strip:
-            detail_lines.append(price_strip)
+            lines.append(f'💠 <b>{html.escape(headline)}</b>')
 
         extra_body = _extract_extra_body(
             text, headline,
@@ -701,16 +701,50 @@ class Mirror:
             discount=discount,
         )
         if extra_body:
-            detail_lines.append(_format_blockquote(extra_body))
+            lines.append(_format_blockquote(extra_body) + '\n')
+        else:
+            lines.append('')
 
-        footer = self._format_footer(channel_name, store=store, headline=headline)
-        if footer:
-            detail_lines.append(footer)
+        # Price section (mirrors notifier.py)
+        if price_str:
+            safe_price = html.escape(price_str)
+            has_mrp = bool(original_price_str and original_price_str != price_str)
+            if has_mrp and discount:
+                lines.append(
+                    f'💎 <b>{safe_price}</b> '
+                    f'(MRP {html.escape(original_price_str)} — {html.escape(discount)})'
+                )
+            elif has_mrp:
+                lines.append(f'💎 <b>{safe_price}</b> (MRP {html.escape(original_price_str)})')
+            else:
+                lines.append(f'💎 <b>{safe_price}</b>')
+        else:
+            lines.append('💎 <i>Price encrypted — check link</i>')
 
-        if detail_lines:
-            blocks.append('\n'.join(detail_lines))
+        node = self._format_node(channel_name, store=store, headline=headline)
+        if node:
+            lines.append(f'📡 Node: {node}\n')
+        else:
+            lines.append('')
 
-        return '\n\n'.join(blocks) if blocks else ''
+        if product_url:
+            lines.append(f'🔗 <a href="{html.escape(product_url, quote=True)}">Access Payload</a>')
+        if message_link:
+            lines.append(f'💬 <a href="{html.escape(message_link, quote=True)}">View Source</a>')
+
+        return '\n'.join(lines).rstrip()
+
+    @staticmethod
+    def _format_node(channel_name, store=None, headline=''):
+        parts = []
+        if channel_name:
+            parts.append(html.escape(channel_name))
+        if store and store != 'Deal':
+            ch_lower = (channel_name or '').lower()
+            hl_lower = (headline or '').lower()
+            if store.lower() not in ch_lower and store.lower() not in hl_lower:
+                parts.append(html.escape(store))
+        return ' · '.join(parts)
 
     # ══════════════════════════════════════
     #  Sending
@@ -760,7 +794,7 @@ class Mirror:
 
     async def handle(self, text, urls, channel_id, channel_name,
                      price_str=None, preview_title=None, product_keys=None,
-                     original_price_str=None, discount=None):
+                     original_price_str=None, discount=None, message_link=None):
         """
         Mirror one channel post. Returns True only when a message actually went out.
 
@@ -812,6 +846,7 @@ class Mirror:
         message = self.format_post(
             text, channel_name, product_url, price_str, preview_title,
             original_price_str=original_price_str, discount=discount,
+            message_link=message_link,
         )
         if not message:
             return False
